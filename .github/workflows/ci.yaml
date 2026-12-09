@@ -79,13 +79,12 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Scan image for critical vulnerabilities
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+      - name: Scan image for critical vulnerabilities (Trivy)
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+            | sh -s -- -b /usr/local/bin
+          trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
       - name: Save image for the end-to-end test
         run: docker save ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }} -o /tmp/image.tar
       - uses: actions/upload-artifact@v4
