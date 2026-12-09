@@ -59,6 +59,14 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.backup.enabled .Values.persistence.enabled }}
+            # Mounted read-only so the backup volume is bound at install time:
+            # K3s local-path uses WaitForFirstConsumer, and an unbound PVC keeps
+            # Helm --wait and the ArgoCD health check stuck in Progressing.
+            - name: backups
+              mountPath: /backups
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -69,3 +77,8 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.backup.enabled .Values.persistence.enabled }}
+        - name: backups
+          persistentVolumeClaim:
+            claimName: {{ include "kpi-api.fullname" . }}-backups
+        {{- end }}
