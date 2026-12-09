@@ -1,0 +1,66 @@
+# Default values. Environment-specific overrides live in environments/<env>/values.yaml.
+
+image:
+  repository: ghcr.io/hashim-sherazi/kpi-api
+  tag: ""            # set by CI (git SHA); falls back to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+# SQLite on a ReadWriteOnce volume: exactly one writer, so one replica and a
+# Recreate rollout. Moving to Postgres would allow scaling out.
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+
+ingress:
+  enabled: false
+  className: traefik   # K3s ships Traefik as its default ingress controller
+  host: kpi.example.com
+  tls: false
+
+persistence:
+  enabled: true
+  storageClass: local-path   # K3s default storage class
+  size: 1Gi
+
+# The API token is never stored in Git. Create it out of band (or with Sealed
+# Secrets / External Secrets) and reference it here.
+auth:
+  existingSecret: ""   # e.g. kpi-api-auth
+  secretKey: token
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+backup:
+  enabled: true
+  schedule: "0 3 * * *"   # daily at 03:00
+  keep: 7                 # number of backups to keep
+  size: 2Gi
+
+monitoring:
+  serviceMonitor:
+    enabled: false   # needs the Prometheus Operator CRDs (kube-prometheus-stack)
+    interval: 30s
+  prometheusRule:
+    enabled: false

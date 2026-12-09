@@ -1,0 +1,45 @@
+# Minimal kube-prometheus-stack settings for a single-node K3s cluster.
+# Installed by monitoring/install-monitoring.sh.
+prometheus:
+  prometheusSpec:
+    retention: 7d
+    # Pick up ServiceMonitors/PrometheusRules from every namespace, not only
+    # those labelled with this Helm release.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 400Mi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests:
+        memory: 64Mi
+
+grafana:
+  adminPassword: ""        # generated; read it from the grafana secret
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 1Gi
+
+# K3s runs these control-plane components inside the k3s binary, so they
+# cannot be scraped as separate targets.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false

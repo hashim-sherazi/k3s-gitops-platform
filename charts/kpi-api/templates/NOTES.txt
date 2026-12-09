@@ -1,0 +1,5 @@
+kpi-api {{ include "kpi-api.image" . }} is deployed.
+
+Check it from inside the cluster:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kpi-api.fullname" . }} 8080:{{ .Values.service.port }}
+  curl localhost:8080/readyz

@@ -1,0 +1,10 @@
+# Staging: updated automatically by CI on every push to main (GitOps).
+image:
+  tag: "0.1.0"   # CI rewrites this line with the new image SHA
+
+ingress:
+  enabled: true
+  host: kpi.staging.example.com
+
+backup:
+  keep: 3

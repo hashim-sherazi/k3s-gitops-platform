@@ -1,0 +1,184 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/kpi-api
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements*.txt
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -v
+
+  lint:
+    name: Lint scripts and manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh monitoring/*.sh
+      - uses: azure/setup-helm@v4
+      - name: Helm lint
+        run: |
+          helm lint charts/kpi-api
+          for env in staging production; do
+            helm lint charts/kpi-api -f environments/$env/values.yaml
+          done
+      - name: Validate rendered manifests against the Kubernetes schema
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz kubeconform
+          for env in staging production; do
+            helm template kpi-api charts/kpi-api -f environments/$env/values.yaml \
+              | ./kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0
+          done
+
+  build:
+    name: Build, scan and push image
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          load: true
+          tags: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan image for critical vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Save image for the end-to-end test
+        run: docker save ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }} -o /tmp/image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: /tmp/image.tar
+          retention-days: 1
+      - name: Push to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }} ${{ env.IMAGE }}:latest
+          docker push ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          docker push ${{ env.IMAGE }}:latest
+
+  e2e:
+    name: End-to-end test on K3s (k3d)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: /tmp
+      - name: Start a K3s cluster in Docker
+        run: |
+          curl -sSL https://raw.githubusercontent.com/k3d-io/k3d/v5.7.5/install.sh | TAG=v5.7.5 bash
+          k3d cluster create ci --wait --image rancher/k3s:v1.31.4-k3s1
+          docker load -i /tmp/image.tar
+          k3d image import ${{ env.IMAGE }}:${{ needs.build.outputs.tag }} -c ci
+      - name: Install the chart
+        run: |
+          kubectl create namespace kpi-ci
+          kubectl -n kpi-ci create secret generic kpi-api-auth --from-literal=token=ci-token
+          helm install kpi-api charts/kpi-api -n kpi-ci \
+            --set image.tag=${{ needs.build.outputs.tag }} \
+            --set image.pullPolicy=Never \
+            --set auth.existingSecret=kpi-api-auth \
+            --wait --timeout 180s
+      - name: Smoke test the API
+        run: |
+          kubectl -n kpi-ci port-forward svc/kpi-api 8080:80 &
+          sleep 5
+          curl -fsS localhost:8080/readyz
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/api/v1/measurements \
+            -H 'Content-Type: application/json' -d '{"cell_id":"lab","rsrp":-90,"rsrq":-12,"sinr":11}')
+          test "$code" = 401   # token is enforced
+          for rsrp in -88 -92; do
+            curl -fsS -X POST localhost:8080/api/v1/measurements \
+              -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' \
+              -d "{\"cell_id\":\"library\",\"rsrp\":$rsrp,\"rsrq\":-11,\"sinr\":15}"
+          done
+          curl -fsS localhost:8080/api/v1/summary | tee /tmp/summary.json
+          grep -q '"samples":2' /tmp/summary.json
+          curl -fsS localhost:8080/metrics | grep 'kpi_api_measurements_stored 2'
+      - name: Test the backup CronJob and data persistence
+        run: |
+          kubectl -n kpi-ci create job backup-now --from=cronjob/kpi-api-backup
+          kubectl -n kpi-ci wait --for=condition=complete job/backup-now --timeout=120s
+          kubectl -n kpi-ci logs job/backup-now | grep 'backup ok'
+          # Data must survive a pod restart (it lives on the PersistentVolume)
+          kubectl -n kpi-ci rollout restart deploy/kpi-api
+          kubectl -n kpi-ci rollout status deploy/kpi-api --timeout=120s
+          kubectl -n kpi-ci port-forward svc/kpi-api 8081:80 &
+          sleep 5
+          curl -fsS localhost:8081/api/v1/summary | grep -q '"samples":2'
+      - name: Debug output on failure
+        if: failure()
+        run: |
+          kubectl -n kpi-ci get all,pvc
+          kubectl -n kpi-ci describe pods
+          kubectl -n kpi-ci logs deploy/kpi-api --tail=100 || true
+
+  deploy-staging:
+    name: Deploy to staging (GitOps)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Point staging at the new image
+        run: |
+          TAG=${{ needs.build.outputs.tag }}
+          sed -i -E "0,/^(\s+tag:).*/s//\1 \"${TAG}\"   # CI rewrites this line with the new image SHA/" \
+            environments/staging/values.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add environments/staging/values.yaml
+          git diff --cached --quiet && { echo "Already up to date"; exit 0; }
+          git commit -m "Deploy kpi-api ${TAG} to staging [skip ci]"
+          git push
+          echo "ArgoCD will sync kpi-api-staging to ${TAG}." >> "$GITHUB_STEP_SUMMARY"

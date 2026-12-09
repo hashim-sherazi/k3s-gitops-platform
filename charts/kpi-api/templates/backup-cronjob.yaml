@@ -1,0 +1,78 @@
+{{- if and .Values.backup.enabled .Values.persistence.enabled }}
+# Nightly consistent SQLite backup with the online backup API (".backup"),
+# written to a separate volume and rotated. Runs on the same node as the app
+# because the data volume is ReadWriteOnce (local-path on K3s).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "kpi-api.fullname" . }}-backups
+  labels:
+    {{- include "kpi-api.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: {{ .Values.persistence.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.size }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "kpi-api.fullname" . }}-backup
+  labels:
+    {{- include "kpi-api.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "kpi-api.selectorLabels" . | nindent 22 }}
+          containers:
+            - name: backup
+              image: {{ include "kpi-api.image" . }}
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              command:
+                - python
+                - -c
+                - |
+                  import glob, os, sqlite3, time
+                  dst = f"/backups/kpi-{time.strftime('%Y%m%d-%H%M%S')}.sqlite3"
+                  with sqlite3.connect("/data/kpi.sqlite3") as src, sqlite3.connect(dst) as out:
+                      src.backup(out)
+                  ok = sqlite3.connect(dst).execute("PRAGMA integrity_check").fetchone()[0]
+                  if ok != "ok":
+                      raise SystemExit(f"integrity check failed: {ok}")
+                  files = sorted(glob.glob("/backups/kpi-*.sqlite3"))
+                  for old in files[:-{{ .Values.backup.keep }}]:
+                      os.remove(old)
+                  print(f"backup ok: {dst}, kept {min(len(files), {{ .Values.backup.keep }})}")
+              volumeMounts:
+                - name: data
+                  mountPath: /data   # not readOnly: SQLite in WAL mode needs the -shm file
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "kpi-api.fullname" . }}-data
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ include "kpi-api.fullname" . }}-backups
+{{- end }}

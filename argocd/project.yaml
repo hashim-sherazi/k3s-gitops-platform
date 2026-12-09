@@ -1,0 +1,17 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: kpi-platform
+  namespace: argocd
+spec:
+  description: kpi-api environments
+  sourceRepos:
+    - https://github.com/hashim-sherazi/k3s-gitops-platform.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: kpi-staging
+    - server: https://kubernetes.default.svc
+      namespace: kpi-production
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace

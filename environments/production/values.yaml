@@ -1,0 +1,27 @@
+# Production: promoted by a pull request that copies the tested staging tag.
+image:
+  tag: "0.1.0"
+
+ingress:
+  enabled: true
+  host: kpi.example.com
+  tls: true
+
+auth:
+  existingSecret: kpi-api-auth   # created out of band, never committed
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+backup:
+  keep: 14
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+  prometheusRule:
+    enabled: true

@@ -1,0 +1,40 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "kpi-api.fullname" . }}
+  labels:
+    {{- include "kpi-api.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: kpi-api
+      rules:
+        - alert: KpiApiDown
+          expr: up{job="{{ include "kpi-api.fullname" . }}"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: kpi-api has been unreachable for 5 minutes
+        - alert: KpiApiHighErrorRate
+          expr: |
+            sum(rate(kpi_api_http_requests_total{status=~"5.."}[5m]))
+              / clamp_min(sum(rate(kpi_api_http_requests_total[5m])), 1e-9) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: More than 5% of kpi-api requests fail with 5xx
+        - alert: KpiApiManyRejectedMeasurements
+          expr: increase(kpi_api_measurements_rejected_total[1h]) > 100
+          labels:
+            severity: info
+          annotations:
+            summary: Many measurements rejected by validation; check the sender
+        - alert: KpiApiBackupMissing
+          expr: time() - kube_cronjob_status_last_successful_time{cronjob="{{ include "kpi-api.fullname" . }}-backup"} > 26 * 3600
+          labels:
+            severity: warning
+          annotations:
+            summary: No successful kpi-api backup in the last 26 hours
+{{- end }}
